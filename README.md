@@ -14,7 +14,7 @@
 - **IP 访问控制**：全局白/黑名单、IP/CIDR 网段、国家码整体封锁；被拦可 302 跳转或显示禁用页；`/entry` 逃生入口 + 最高白名单兜底
 - **TG bot 签到（v2.0.0 新增）**：面板内置 Telegram 签到——手机号 / session 登录后给机器人发命令（如 /checkin），每天时间窗内自动执行；自研 MTProto 客户端直连 Telegram，零第三方依赖
 - **TG Persona 自动化（v2.1.0 新增）**：在签到账号之上叠加自动化——关键词自动回复 / 点表情、群保号定时发言（可自动删除）、签到（点按钮 / 连点 / 成功失败判定 / 积分提取）、抢注监控、抢红包、自定义多步任务（含验证码识别）、自动水群、通知推送（Bark / TG Bot）、会话守护，全部面板可视化配置
-- **部署**：单文件 `server.js` + 单文件 `panel.html`（+ 可选 `tg-persona.js` 自动化模块），零依赖，systemd 常驻
+- **部署**：单文件 `server.js` + 单文件 `panel.html`（+ 可选 `tg-persona.js` 自动化模块），零依赖，systemd / OpenRC（Alpine）常驻
 
 ---
 
@@ -73,7 +73,7 @@ emby-proxy/
 ├── updater.js         # GitHub 固定 commit 检查、备份、校验、替换与回滚
 ├── VERSION            # 当前语义化版本号
 ├── tg-persona.js      # （可选）TG Persona 自动化模块，缺省不影响面板其余功能
-├── install.sh         # 一键安装 / 升级 / 卸载脚本
+├── install.sh         # 一键安装 / 升级 / 卸载脚本（systemd 与 OpenRC/Alpine 双支持）
 ├── data/
 │   ├── config.json    # 管理员密钥 / 网页密码 / 订阅者 / 前后端域名 / 网络优先 / ipguard 访问控制
 │   ├── routes.json    # 反代节点路由表
@@ -92,28 +92,36 @@ emby-proxy/
 把 `install.sh`、`server.js`、`panel.html` 三个文件放同一目录，然后：
 
 ```bash
-sudo bash install.sh
+sudo sh install.sh          # Alpine / busybox 用 sh；装了 bash 的机器 bash 也行
 ```
 
 （GitHub 仓库上传后，也可以一行搞定，无需下载文件：）
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/MakkaPakka518/EmbyProxy-VPS/refs/heads/main/install.sh | bash
+# Debian / Ubuntu / CentOS 等（有 curl）
+curl -sSL https://raw.githubusercontent.com/MakkaPakka518/EmbyProxy-VPS/refs/heads/main/install.sh | sh
+
+# Alpine（自带 wget，无需先装 curl）
+wget -qO- https://raw.githubusercontent.com/MakkaPakka518/EmbyProxy-VPS/refs/heads/main/install.sh | sh
 ```
 
-脚本自动完成全部步骤：检测 Node.js → 下载程序文件 → 生成管理密钥 → 初始化配置 → 注册 systemd（开机自启 + 崩溃自动重启）→ 验证面板 → 输出面板地址和管理密码。
+脚本自动完成全部步骤：检测 Node.js（Alpine 用 `apk` 装，其它系统用 `apt/dnf/yum`）→ 补齐运行时依赖（Alpine 缺 GNU tar 会自动装，否则一键更新解压失败）→ 下载程序文件 → 生成管理密钥 → 初始化配置 → **按系统注册服务**（systemd 发行版用 systemd，Alpine 用 OpenRC，均为开机自启 + 崩溃自动重启）→ 用 Node 自身探测验证面板 → 输出面板地址和管理密码。
+
+> **Alpine 说明**：脚本本身是 POSIX `sh`，不依赖 bash；Node 用 `apk add nodejs`（旧版 Alpine 自动补 `nodejs-current`）。服务文件为 `/etc/init.d/emby-proxy`，参数在 `/etc/conf.d/emby-proxy`（`PORT` / `NODE_OPTIONS`）。
+>
+> **小内存机器**：脚本会读 `/proc/meminfo`，物理内存 ≤256MB 时自动给 Node 加堆上限（`--max-old-space-size=48 --max-semi-space-size=2`），避免大库浏览/多路播放时 OOM；想改就编辑 `/etc/conf.d/emby-proxy`（Alpine）或 systemd unit 里的 `NODE_OPTIONS`。没有 swap 的机器脚本还会打印加 swap 的命令。
 
 跑完记下输出的**面板地址**和**管理密码**，浏览器打开 `http://服务器IP:端口/` 输入密码即可登录。已安装过再跑一遍会保留原有配置，可当升级用。
 
 #### 一键卸载
 
-不想用了，同样一条命令卸载干净（停止服务、删除 systemd 托管、删除全部配置/节点/订阅者数据）：
+不想用了，同样一条命令卸载干净（停止服务、删除服务托管、删除全部配置/节点/订阅者数据）：
 
 ```bash
-sudo bash install.sh uninstall
+sudo sh install.sh uninstall
 ```
 
-（也可以不下载文件直接卸载：`curl -sSL https://raw.githubusercontent.com/MakkaPakka518/EmbyProxy-VPS/refs/heads/main/install.sh | bash -s uninstall`）
+（也可以不下载文件直接卸载：`curl -sSL https://raw.githubusercontent.com/MakkaPakka518/EmbyProxy-VPS/refs/heads/main/install.sh | sh -s uninstall`，Alpine 把 `curl -sSL` 换成 `wget -qO-`）
 
 执行后会先问一句确认，输入 `y` 回车才真正删除，误输入或回车直接取消，不会动任何东西。卸载后想重装，再跑一次安装命令即可。
 
@@ -188,11 +196,54 @@ systemctl status emby-proxy
 
 看到 `active (running)` 即成功；`failed` 见下方排查表。
 
+#### Alpine（OpenRC）替代写法
+
+Alpine 没有 systemd，用 **OpenRC** 托管（一键脚本会自动生成下面这些文件，想手写也可以）。先 `which node` 取路径，然后：
+
+```bash
+cat > /etc/init.d/emby-proxy <<'EOF'
+#!/sbin/openrc-run
+name="emby-proxy"
+description="Emby Proxy Manager (VPS)"
+
+directory="/opt/emby-proxy"
+command="/usr/bin/node"
+command_args="server.js"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/emby-proxy.log"
+error_log="/var/log/emby-proxy.log"
+supervisor="supervise-daemon"      # 崩溃自动重启（openrc 自带 supervise-daemon）
+respawn_delay=3
+respawn_max=0
+
+export PORT="${PORT:-3333}"
+export EMBY_PROXY_INIT=openrc      # 让面板「一键更新」知道用 rc-service 重启
+
+depend() { need net; after firewall; }
+EOF
+chmod 755 /etc/init.d/emby-proxy
+
+rc-update add emby-proxy default
+rc-service emby-proxy start
+```
+
+确认启动成功：
+
+```bash
+rc-service emby-proxy status
+tail -n 30 /var/log/emby-proxy.log
+```
+
+> `EMBY_PROXY_INIT=openrc` 别省：面板一键更新改写程序文件后靠它判断该用 `rc-service` 重启；不设也能更新成功，但需要你手动重启。
+> 另外 Alpine 请确保装的是 **GNU tar**（`apk add tar`）：busybox tar 不认 `--no-same-owner`，一键更新会在解压步骤失败。
+
 ### 第四步：验证
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3333/          # 输出 200 即面板已启动
 ```
+
+> Alpine 默认没有 curl：改用自带的 wget 验证 —— `wget -q -O /dev/null http://127.0.0.1:3333/ && echo '面板已启动'`。
 
 再试登录：
 
@@ -201,6 +252,8 @@ curl -s -X POST http://127.0.0.1:3333/api/login \
   -H 'Content-Type: application/json' \
   -d '{"token":"你第二步设置的密钥"}'
 ```
+
+> Alpine 上这条登录命令要先 `apk add --no-cache curl`；不装也可以直接在浏览器里登录。
 
 返回 `{"success":true,"role":"admin"}` 就全通了，浏览器打开 `http://你的服务器IP:3333/` 就能进面板。
 
@@ -212,7 +265,12 @@ curl -s -X POST http://127.0.0.1:3333/api/login \
 先看日志，日志会告诉你真实原因：
 
 ```bash
+# systemd 系统
 journalctl -u emby-proxy -n 30 --no-pager
+
+# Alpine（OpenRC）
+rc-service emby-proxy status
+tail -n 50 /var/log/emby-proxy.log
 ```
 
 常见报错对照：
@@ -231,6 +289,16 @@ systemctl restart emby-proxy      # 重启（改配置/换文件后必须用它�
 systemctl stop emby-proxy         # 停止
 systemctl status emby-proxy       # 看状态
 journalctl -u emby-proxy -f       # 实时滚动的日志（Ctrl+C 退出）
+```
+
+Alpine（OpenRC）对应命令：
+
+```bash
+rc-service emby-proxy restart     # 重启
+rc-service emby-proxy stop        # 停止
+rc-service emby-proxy status      # 看状态
+tail -f /var/log/emby-proxy.log   # 实时滚动的日志（Ctrl+C 退出）
+rc-update add emby-proxy default  # 开机自启（一键脚本已自动加）
 ```
 
 **Q: 不想用 systemd，就想简单跑一下？**  
@@ -379,10 +447,10 @@ POST /api/purge-cache      —                      清理缓存
 
 重启 / 停止 / 看日志等常用命令都在上文"常见问题排查"的表里，不再重复。
 
-- **改端口**：编辑 `server.js` 顶部 `PORT` 常量后 `systemctl restart emby-proxy`
+- **改端口**：编辑 `server.js` 顶部 `PORT` 常量后重启服务；Alpine 更省事——直接改 `/etc/conf.d/emby-proxy` 里的 `PORT`（不用动代码）再 `rc-service emby-proxy restart`
 - **改密钥**：编辑 `data/config.json` 的 `adminToken` 后重启
-- **升级版本（推荐）**：管理员登录面板后，在顶部「系统更新」卡片点「检查更新 → 一键更新」。更新器会固定 GitHub main 的 commit，备份当前程序到 `data/update-backup-*`，校验归档后只替换程序文件；`data/` 配置与账号数据不动。systemd 安装会自动重启。
-- **手动升级**：覆盖 `server.js`、`panel.html`、`tg-persona.js`、`updater.js`、`VERSION` 后执行 `systemctl restart emby-proxy`。
+- **升级版本（推荐）**：管理员登录面板后，在顶部「系统更新」卡片点「检查更新 → 一键更新」。更新器会固定 GitHub main 的 commit，备份当前程序到 `data/update-backup-*`，校验归档后只替换程序文件；`data/` 配置与账号数据不动。**systemd 与 OpenRC 安装都会自动重启**（更新器自动识别托管方式：systemd 走 `systemctl`，Alpine 走 `rc-service`）。
+- **手动升级**：覆盖 `server.js`、`panel.html`、`tg-persona.js`、`updater.js`、`VERSION` 后执行 `systemctl restart emby-proxy`（Alpine：`rc-service emby-proxy restart`）。
 
 ---
 
@@ -443,6 +511,8 @@ A: 默认 3333 即为不占用；如确需 80/443，改 `server.js` 顶部 `PORT
 
 直接跑 `node server.js` 有两个问题：**一关 SSH 窗口程序就死了**，**服务器重启也不会自启**。systemd 是 Linux 自带的进程管家，用它托管程序后：开机自动启动、程序崩了自动拉起、24 小时在后台跑。托管文件叫"服务文件"，存在 `/etc/systemd/system/` 下。
 
+> Alpine 用的是另一套同类工具 **OpenRC**：服务脚本放 `/etc/init.d/<名字>`，参数放 `/etc/conf.d/<名字>`，命令是 `rc-service` / `rc-update`——和 `systemctl` / `systemctl enable` 一一对应。下文 systemd 的讲解，Alpine 把命令换成对应的 `rc-service` 即可（文末「常用运维」也列了对照表）。
+
 ### 2. service 文件每行是什么意思？
 
 ```text
@@ -480,6 +550,8 @@ ExecStart=node server.js              ← 错误：systemd 环境里 PATH 不完
 | `systemctl status emby-proxy` | 看状态，`active (running)` = 正常 |
 | `systemctl daemon-reload` | 改了 service 文件后让 systemd 重新读一遍 |
 | `journalctl -u emby-proxy -f` | 实时滚动日志（Ctrl+C 退出） |
+
+Alpine（OpenRC）对照：`rc-update add emby-proxy default` = 开机自启；`rc-service emby-proxy start|stop|restart|status` = 启停/状态；日志看 `/var/log/emby-proxy.log`。
 
 ### 5. 为什么改完配置必须 restart？
 
