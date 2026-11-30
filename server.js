@@ -13,7 +13,7 @@ const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
 const dns = require('dns');
-const { spawnSync } = require('child_process');
+const { spawnSync, spawn } = require('child_process');
 
 // VERSION: 2.3.0（媒体 302 默认经 VPS 中转；节点可切换客户端直连；修复形式 B 路径和响应头）
 const PORT = parseInt(process.env.PORT || '3333', 10);
@@ -84,6 +84,40 @@ applyIpv6Policy();
 /* ==========================================================
  * 版本检查与在线更新
  * ========================================================== */
+/* 一键更新后的自动重启：自动识别 systemd / OpenRC（Alpine）。
+   只有被服务管理器托管时才自动重启；手动 `node server.js` 调试时不擅自退出。 */
+function detectServiceManager() {
+  const hint = String(process.env.EMBY_PROXY_INIT || '').toLowerCase();
+  if (hint === 'systemd' || hint === 'openrc') return hint;
+  // systemd 会注入 INVOCATION_ID；OpenRC 由 install.sh 在服务脚本里设 EMBY_PROXY_INIT，
+  // 兜底再认 /run/openrc（Alpine 上一定存在）。
+  if (process.env.INVOCATION_ID) return 'systemd';
+  try { if (fs.existsSync('/run/openrc')) return 'openrc'; } catch (_) {}
+  return '';
+}
+
+function restartService() {
+  const manager = detectServiceManager();
+  if (manager === 'systemd') {
+    const result = spawnSync('systemctl', ['restart', '--no-block', 'emby-proxy'], {
+      stdio: 'ignore', timeout: 5000
+    });
+    return !!(result && result.status === 0);
+  }
+  if (manager === 'openrc') {
+    // rc-service restart 会先停掉本进程，用 detached 异步发出，避免阻塞事件循环等自己退出。
+    try {
+      const child = spawn('rc-service', ['emby-proxy', 'restart'], { stdio: 'ignore', detached: true });
+      child.unref();
+      return true;
+    } catch (error) {
+      console.error('[更新器] 触发 OpenRC 重启失败:', error.message);
+      return false;
+    }
+  }
+  return false;
+}
+
 let updateCtl = null;
 try {
   const { createUpdater } = require(path.join(__dirname, 'updater.js'));
@@ -94,14 +128,7 @@ try {
     branch: 'main',
     service: 'emby-proxy',
     currentVersion: APP_VERSION,
-    onUpdated: async () => {
-      // install.sh 创建的 systemd 服务会带 INVOCATION_ID；手动 node 启动时不擅自退出。
-      if (!process.env.INVOCATION_ID) return false;
-      const result = spawnSync('systemctl', ['restart', '--no-block', 'emby-proxy'], {
-        stdio: 'ignore', timeout: 5000
-      });
-      return result.status === 0;
-    }
+    onUpdated: async () => restartService()
   });
 } catch (error) {
   console.error('[更新器] 加载失败:', error.message);
