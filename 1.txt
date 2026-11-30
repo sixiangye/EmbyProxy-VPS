@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+/**
+ * Emby 反代管理面板 (VPS 版)
+ * 零依赖 Node.js 服务：反代引擎 + 管理面板 API + JSON 文件存储
+ * 默认端口 3333，不占用 80/443
+ */
+'use strict';
+
+const http = require('http');
+const https = require('https');
+const net = require('net');
+const tls = require('tls');
+const fs = require('fs');
+const path = require('path');
+const dns = require('dns');
+const { spawnSync, spawn } = require('child_process');
+
+// VERSION: 2.3.0（媒体 302 默认经 VPS 中转；节点可切换客户端直连；修复形式 B 路径和响应头）
+const PORT = parseInt(process.env.PORT || '3333', 10);
+const DATA_DIR = path.join(__dirname, 'data');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+const ROUTES_FILE = path.join(DATA_DIR, 'routes.json');
+const STATS_FILE = path.join(DATA_DIR, 'stats.json');
+const PANEL_FILE = path.join(__dirname, 'panel.html');
+const VERSION_FILE = path.join(__dirname, 'VERSION');
+const APP_VERSION = (() => {
+  try { return fs.readFileSync(VERSION_FILE, 'utf8').trim() || '2.3.0'; }
+  catch (_) { return '2.3.0'; }
+})();
+
+/* ==========================================================
+ * 数据层（JSON 文件存储）
+ * ========================================================== */
+function ensureData() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(CONFIG_FILE)) {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({
+      adminToken: 'changeme_please',
+      adminPass: null,
+      subscribers: [],
+      frontendDomain: '',
+      backendDomain: '',
+      networkPreference: 'auto',
+      ipguard: { mode: 'off', ips: [], countries: [], redirect: '' },
+      ipguardTrusted: [],
+    }, null, 2));
+  }
+  if (!fs.existsSync(ROUTES_FILE)) fs.writeFileSync(ROUTES_FILE, JSON.stringify([], null, 2));
+  if (!fs.existsSync(STATS_FILE)) fs.writeFileSync(STATS_FILE, JSON.stringify({}, null, 2));
+}
+
+function loadJSON(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { return fallback; }
+}
+
+function saveJSON(file, data) {
+  try { fs.writeFileSync(file, JSON.stringify(data, null, 2)); }
+  catch (e) { console.error('保存失败', file, e.message); }
+}
+
+ensureData();
+let config = loadJSON(CONFIG_FILE, {});
+let routes = loadJSON(ROUTES_FILE, []);
+let stats = loadJSON(STATS_FILE, {});
+if (!config.ipguard || typeof config.ipguard !== 'object') config.ipguard = { mode: 'off', ips: [], countries: [], redirect: '' };
+if (!Array.isArray(config.ipguardTrusted)) config.ipguardTrusted = [];
+
+const persistConfig = () => saveJSON(CONFIG_FILE, config);
+const persistRoutes = () => saveJSON(ROUTES_FILE, routes);
+const persistStats = () => saveJSON(STATS_FILE, stats);
+
+/* 全局 IPv6/IPv4 优先：调整系统 DNS 解析顺序（Node 17+ 支持 ipv6first，Node 18+ 支持 ipv4first），
+   auto=跟随系统默认、v6=优先 IPv6、v4=优先 IPv4；目标缺少对应地址族时自动回退 */
+function applyIpv6Policy() {
+  try {
+    const order = config.networkPreference === 'v6' ? 'ipv6first'
+      : config.networkPreference === 'v4' ? 'ipv4first' : 'verbatim';
+    dns.setDefaultResultOrder(order);
+  } catch (e) { /* 低版本 Node 不支持则忽略 */ }
+}
+applyIpv6Policy();
+
+/* ==========================================================
+ * 版本检查与在线更新
+ * ========================================================== */
+/* 一键更新后的自动重启：自动识别 systemd / OpenRC（Alpine）。
+   只有被服务管理器托管时才自动重启；手动 `node server.js` 调试时不擅自退出。 */
+function detectServiceManager() {
+  const hint = String(process.env.EMBY_PROXY_INIT || '').toLowerCase();
+  if (hint === 'systemd' || hint === 'openrc') return hint;
+  // systemd 会注入 INVOCATION_ID；OpenRC 由 install.sh 在服务脚本里设 EMBY_PROXY_INIT，
+  // 兜底再认 /run/openrc（Alpine 上一定存在）。
+  if (process.env.INVOCATION_ID) return 'systemd';
+  try { if (fs.existsSync('/run/openrc')) return 'openrc'; } catch (_) {}
+  return '';
+}
+
+function restartService() {
+  const manager = detectServiceManager();
+  if (manager === 'systemd') {
+    const result = spawnSync('systemctl', ['restart', '--no-block', 'emby-proxy'], {
+      stdio: 'ignore', timeout: 5000
+    });
+    return !!(result && result.status === 0);
+  }
+  if (manager === 'openrc') {
+    // rc-service restart 会先停掉本进程，用 detached 异步发出，避免阻塞事件循环等自己退出。
+    try {
+      const child = spawn('rc-service', ['emby-proxy', 'restart'], { stdio: 'ignore', detached: true });
+      child.unref();
+      return true;
+    } catch (error) {
+      console.error('[更新器] 触发 OpenRC 重启失败:', error.message);
+      return false;
+    }
+  }
+  return false;
+}
+
+let updateCtl = null;
+try {
+  const { createUpdater } = require(path.join(__dirname, 'updater.js'));
+  updateCtl = createUpdater({
+    baseDir: __dirname,
+    dataDir: DATA_DIR,
+    repo: 'MakkaPakka518/EmbyProxy-VPS',
+    branch: 'main',
+    service: 'emby-proxy',
+    currentVersion: APP_VERSION,
+    onUpdated: async () => restartService()
+  });
+} catch (error) {
+  console.error('[更新器] 加载失败:', error.message);
+}
