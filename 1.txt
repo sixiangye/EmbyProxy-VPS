@@ -1,3 +1,6 @@
+用下面的内容替换server.js的前107行，不能用网页替换，超长了
+
+
 #!/usr/bin/env node
 /**
  * Emby 反代管理面板 (VPS 版)
